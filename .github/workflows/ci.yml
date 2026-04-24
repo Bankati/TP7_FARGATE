@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test-api:
+    name: Lint & Test API
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./apps/api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: ./apps/api/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-coverage
+          path: ./apps/api/coverage
+
+  lint-and-test-web:
+    name: Lint & Test Web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: ./apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: [lint-and-test-api, lint-and-test-web]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan API dependencies
+        working-directory: ./apps/api
+        run: |
+          npm audit --audit-level=high || true
+
+      - name: Scan Web dependencies
+        working-directory: ./apps/web
+        run: |
+          npm audit --audit-level=high || true
+
+      - name: Build API Docker image
+        working-directory: ./apps/api
+        run: docker build -t tp7-api:scan -f Dockerfile .
+
+      - name: Run Trivy image scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'tp7-api:scan'
+          format: 'sarif'
+          output: 'trivy-api.sarif'
+
+  build-and-push:
+    name: Build & Push ECR
+    runs-on: ubuntu-latest
+    needs: [security-scan]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API
+        working-directory: ./apps/api
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/tp7-api:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/tp7-api:$IMAGE_TAG
+          docker tag $ECR_REGISTRY/tp7-api:$IMAGE_TAG $ECR_REGISTRY/tp7-api:latest
+          docker push $ECR_REGISTRY/tp7-api:latest
+
+      - name: Build and push Web
+        working-directory: ./apps/web
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/tp7-web:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/tp7-web:$IMAGE_TAG
+          docker tag $ECR_REGISTRY/tp7-web:$IMAGE_TAG $ECR_REGISTRY/tp7-web:latest
+          docker push $ECR_REGISTRY/tp7-web:latest
